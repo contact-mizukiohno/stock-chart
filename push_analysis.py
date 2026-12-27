@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = "lurr2n-maker/stock-chart"
+REPO = "contact-mizukiohno/stock-chart"
 GH = shutil.which("gh") or r"C:\Program Files\GitHub CLI\gh.exe"
 raw = (Path(__file__).resolve().parent / "analysis.json").read_bytes()
 packed = base64.b64encode(gzip.compress(raw, 9))

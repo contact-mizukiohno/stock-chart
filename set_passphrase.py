@@ -15,7 +15,7 @@ import sys
 
 import update_data as u
 
-REPO = "lurr2n-maker/stock-chart"
+REPO = "contact-mizukiohno/stock-chart"
 GH = shutil.which("gh") or r"C:\Program Files\GitHub CLI\gh.exe"
 
 
