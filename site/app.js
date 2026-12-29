@@ -554,9 +554,9 @@
       kids.push(el('p', { class: 'note' }, (bits.length ? bits.join('、') + '。' : '') + '「傾きを延ばした来期」は過去の通期の数字に直線を当てて 1 年先へ延ばしただけの機械的な計算で、会社の計画や将来の結果を示すものではありません。'));
     }
     if (f.q && f.q.length) kids.push(el('h3', null, '四半期の業績（3 か月ごと）'), finTable(f.q, ['売上高', '営業利益', '純利益'], false));
-    if (data.tdnet && data.tdnet.length) kids.push(el('h3', null, '適時開示（新しい順）'), discList(data.tdnet));
+    if (data.tdnet && data.tdnet.length) kids.push(el('h3', null, '適時開示（直近 1 か月）'), discList(data.tdnet));
     if (data.news && data.news.length) {
-      kids.push(el('h3', null, '関連ニュース'), el('ul', { class: 'news' }, ...data.news.filter(n => /^https:\/\//.test(n.url)).map(n => {
+      kids.push(el('h3', null, '関連ニュース（直近 1 か月）'), el('ul', { class: 'news' }, ...data.news.filter(n => /^https:\/\//.test(n.url)).map(n => {
         const d = n.t ? new Date(n.t * 1000) : null;
         return el('li', null, el('a', { href: n.url, target: '_blank', rel: 'noopener' }, n.title), el('small', null, (d ? (d.getMonth() + 1) + '/' + d.getDate() + '　' : '') + (n.src || '')));
       })));
@@ -651,6 +651,19 @@
           el('small', null, '5 割の幅 ' + yen(t.lo) + ' 〜 ' + yen(t.hi))))),
         el('p', { class: 'note' }, '形が似ていた過去の例の集計です。当たることを示すものではありません。')));
     }
+    const D = data.d, n = D.length - 1, cs = D.map(r => r[4]), now = cs[n];
+    const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : 'flat';
+    const tile = (k, v, cls, sub) => el('div', { class: 'tile' }, el('small', null, k), el('b', { class: 'num ' + (cls || '') }, v), sub ? el('small', null, sub) : '');
+    const chg = (label, k) => { if (n < k) return null; const v = (now / cs[n - k] - 1) * 100; return tile(label, sg2(v) + '%', tone(v)); };
+    if (n >= 25) {
+      const yr = D.slice(-245), hi = Math.max(...yr.map(r => r[2])), lo = Math.min(...yr.map(r => r[3])), m25 = sma(cs, 25)[n], bb = bands(cs, 20, 1), sd = bb.up[n] - bb.mid[n];
+      const dev = (now / m25 - 1) * 100, z = sd ? (now - bb.mid[n]) / sd : 0, r14 = rsi(cs, 14)[n], v25 = D.slice(-26, -1).reduce((a, r) => a + r[5], 0) / 25;
+      cards.push(card('株価の位置（日足）', null, el('div', { class: 'tiles' }, ...[chg('1 週間', 5), chg('1 か月', 20), chg('3 か月', 60), chg('1 年', 245),
+        tile('1 年の値幅の中で', hi > lo ? Math.round((now - lo) / (hi - lo) * 100) + '%' : '—', '', fmtAuto(lo) + ' 〜 ' + fmtAuto(hi)),
+        tile('25 日線からの乖離', sg2(dev) + '%', tone(dev)), tile('ボリンジャー', sg2(z) + 'σ', tone(z)), tile('RSI（14 日）', r14.toFixed(0), '', r14 >= 70 ? '買われすぎの目安' : r14 <= 30 ? '売られすぎの目安' : ''),
+        tile('出来高', v25 ? (D[n][5] / v25).toFixed(1) + ' 倍' : '—', '', '25 日平均と比べて')].filter(Boolean)),
+        el('p', { class: 'note' }, '値幅の中の位置は、0% が 1 年の安値、100% が高値です。')));
+    }
     if (patsNow.length) {
       cards.push(card('チャートの形（' + TFS.find(t => t.id === state.tf).label + '）', ['くわしく', () => $('openPat').click()],
         el('dl', { class: 'memo' }, ...patsNow.flatMap(p => { const now = p.items.find(i => i[0] === '今の位置') || p.items[0]; return [el('dt', null, p.name + '　', el('small', null, p.state)), el('dd', null, now[1])]; }))));
@@ -659,12 +672,35 @@
       cards.push(card('Claude の考察（' + (data.note.date || '') + ' 時点）', ['会社の数字', () => $('openInfo').click()],
         el('dl', { class: 'memo' }, ...data.note.items.flatMap(([k, v]) => [el('dt', null, k), el('dd', null, v)]))));
     }
-    if (data.tdnet && data.tdnet.length) cards.push(card('適時開示', null, discList(data.tdnet.slice(0, 6))));
-    if (data.news && data.news.length) {
-      cards.push(card('ニュース', null, el('ul', { class: 'news' }, ...data.news.slice(0, 6).map(n => el('li', null, el('a', { href: n.url, target: '_blank', rel: 'noopener' }, n.title), el('small', null, md(n.t) + '　' + (n.src || '')))))));
-    }
     const mg = data.margin;
-    box.replaceChildren(...cards);
+    if (mg) {
+      const bd = mg.buy[0] - mg.buy[1], sd = mg.sell[0] - mg.sell[1], sh = v => v.toLocaleString('ja-JP') + ' 株', df = v => '前日比 ' + (v > 0 ? '+' : '') + v.toLocaleString('ja-JP');
+      cards.push(card('信用の需給（' + mg.date.slice(5) + ' ' + (mg.kind || '') + '）', null, el('div', { class: 'tiles' },
+        tile('買い残', sh(mg.buy[2]), '', df(bd)), tile('売り残', sh(mg.sell[2]), '', df(sd)), tile('貸借倍率', mg.sell[2] ? (mg.buy[2] / mg.sell[2]).toFixed(2) + ' 倍' : '—')),
+        el('p', { class: 'note' }, '日証金の貸借取引の分です。')));
+    }
+    const p = (data.info && data.info.prof) || {}, f = (data.info && data.info.fin) || {}, a = f.a || [], more = ['くわしく', () => $('openInfo').click()];
+    if (data.info && data.info.prof) {
+      cards.push(card('割安さと稼ぐ力', more, el('div', { class: 'tiles' }, tile('時価総額', yen(p.cap)), tile('PER（実績）', numOr(p.per, 1, ' 倍')), tile('PBR', numOr(p.pbr, 2, ' 倍')),
+        tile('配当利回り', pct(p.yield, 2)), tile('ROE', pct(p.roe)), tile('営業利益率', pct(p.margin)))));
+    }
+    if (a.length) {
+      const fc = data.info.fin ? forecast(a) : null, q = f.q || [], lq = q[q.length - 1];
+      cards.push(card('業績（通期）', more, finTable(a.slice(-3).map(r => [r[0], r[1], r[2], r[3]]), ['売上高', '営業利益', '純利益'], true),
+        lq ? el('p', { class: 'note' }, '直近の四半期（' + lq[0].slice(0, 7).replace('-', '/') + ' まで）：売上高 ' + yen(lq[1]) + '、営業利益 ' + yen(lq[2]) + (fc && fc.qYoY != null ? '。売上高は前年の同じ時期と比べて ' + sg2(fc.qYoY * 100) + '%' : '')) : ''));
+    }
+    const gov = data.gov || [];
+    if (gov.length) cards.unshift(card('政府・外交の動き（新しい順）', null, el('ul', { class: 'news' }, ...gov.map((n, i) => el('li', i >= 6 ? { hidden: true } : null,
+      el('a', { href: n.url, target: '_blank', rel: 'noopener' }, n.title), el('small', null, md(n.t) + '　' + n.label + '　' + (n.src || ''))))),
+      gov.length > 6 ? el('button', { type: 'button', onclick: e => { e.target.parentNode.querySelectorAll('li[hidden]').forEach(x => { x.hidden = false; }); e.target.remove(); } }, 'ほかの ' + (gov.length - 6) + ' 件も見る') : '',
+      el('p', { class: 'note' }, '会社名は出ていないものの、事業や相場に関わりそうな発言や動きを、直近 2 週間の報道から自動で選んでいます。株価への影響を示すものではありません。')));
+    const none = t => el('p', { class: 'note' }, '直近 1 か月の' + t + 'はありません。');
+    if (data.tdnet) cards.push(card('適時開示（直近 1 か月）', null, data.tdnet.length ? discList(data.tdnet.slice(0, 6)) : none('適時開示')));
+    if (data.news && !data.news.length) cards.push(card('ニュース（直近 1 か月）', null, none('ニュース')));
+    if (data.news && data.news.length) {
+      cards.push(card('ニュース（直近 1 か月）', null, el('ul', { class: 'news' }, ...data.news.slice(0, 6).map(n => el('li', null, el('a', { href: n.url, target: '_blank', rel: 'noopener' }, n.title), el('small', null, md(n.t) + '　' + (n.src || '')))))));
+    }
+    box.replaceChildren(el('div', { class: 'cols' }, ...cards));
   }
 
   /* ---------- 関連しそうな政策・イベント（チャートの上の帯） ---------- */

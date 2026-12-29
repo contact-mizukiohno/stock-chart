@@ -23,6 +23,7 @@ import sys
 import time
 import unicodedata
 import urllib.parse
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -210,14 +211,13 @@ def fetch_info(sym):
 NEWS = "https://news.google.com/rss/search?q={q}&hl=ja&gl=JP&ceid=JP:ja"
 
 
-def fetch_news(name, code, limit=10):
-    return news_search(f'"{name}" {code} when:60d', limit)
+RECENT_DAYS = 31  # ニュース・適時開示・大きく動いた日は、直近 1 か月ぶんだけ載せる
 
 
 ROUNDUP = re.compile(r"パラボリック|一目均衡|ゴールデンクロス|デッドクロス|MACD|RSI|ボリンジャー|テクニカル|\d+\s*銘柄|銘柄一覧|ランキング|"
                      r"値上がり率|値下がり率|出来高変化率|売買代金|年初来(高値|安値)更新|ストップ(高|安).*(銘柄|一覧)|"
                      r"(大引け|前引け|寄り付き|前場|後場)[）)]?\s*[＝=]|信用残|レーティング日報|格付け?一覧|本日の【|"
-                     r"今の株価の理由|の業績・財務|:\s*決算情報$|株価・株式情報|掲示板|株主優待はある")
+                     r"今の株価の理由|の業績・財務|:\s*決算情報$|株価・株式情報|掲示板|株主優待はある|動いた(株|銘柄)|出来た株|株つぶやき|注目(銘柄|ニュース)|おすすめ銘柄")
 
 
 def about_company(items, name, code):
@@ -252,15 +252,17 @@ def fetch_disclosures(code):
     return sorted(out, key=lambda x: -x["t"])
 
 
-def find_moves(d, name, code, news, disc=(), keep=14, extra=6):
-    """直近 1 年で大きく動いた日（前日比や寄り付きの窓）を拾い、前日の引け後から当日までのニュースを結び付ける。"""
+def find_moves(d, name, code, news, disc=(), keep=14, extra=3):
+    """直近 1 か月で大きく動いた日（前日比や寄り付きの窓）を拾い、前日の引け後から当日までのニュースを結び付ける。"""
     rows = d[-250:]
     if len(rows) < 30:
         return []
     chg = [abs(rows[i][4] / rows[i - 1][4] - 1) for i in range(1, len(rows))]
     usual = sorted(chg)[len(chg) // 2]
-    moves = []
-    for i in range(1, len(rows)):
+    moves, since = [], time.time() - RECENT_DAYS * 86400
+    for i in range(1, len(rows)):  # 「大きい」の基準は 1 年ぶんの値動きで決め、載せるのは直近だけ
+        if rows[i][0] < since:
+            continue
         pc, r = rows[i - 1][4], rows[i]
         c, g = r[4] / pc - 1, r[1] / pc - 1
         if abs(c) >= max(0.07, usual * 3.5) or abs(g) >= max(0.05, usual * 2.5):
@@ -281,7 +283,7 @@ def find_moves(d, name, code, news, disc=(), keep=14, extra=6):
     for m in moves:
         if attach(m, news) or m["disc"] or left <= 0:
             continue
-        left -= 1  # 1 年ぶんの検索に無かった日は、その日の前後だけを探し直す（回数を絞る）
+        left -= 1  # まとめての検索に無かった日は、その日の前後だけを探し直す（回数を絞る）
         day = lambda t: datetime.fromtimestamp(t + JST, timezone.utc).strftime("%Y-%m-%d")
         try:
             attach(m, about_company(news_search(f'"{name}" {code} after:{day(m["from"] - 86400)} before:{day(m["to"] + 86400)}', 30), name, code))
@@ -359,21 +361,43 @@ def fetch_calendar(weeks=7):
     return sorted(out, key=lambda e: (e["d"], {"未明": "00", "昼ごろ": "12"}.get(e["time"], e["time"] if re.match(r"\d", e["time"]) else "99")))
 
 
-_events = {}
+# ---------- 政府高官の発言や外交の動き（会社名は出ないが、事業や相場に関わりそうなもの） ----------
+OFFICIAL = re.compile(r"首相|大臣|長官|総裁|議長|大統領|主席|高官|首脳|会談|財務官|[外財総法農環防]務?相|経産相|厚労相|国交相|デジタル相|文科相|担当相|"
+                      r"政府|内閣|閣議|官邸|外務省|総務省|財務省|経産省|金融庁|警察庁|デジタル庁|文化庁|観光庁|商務省|国会|法案|改正|省令|規制|制裁|関税|日銀|FRB|FOMC")
+PRESS = re.compile(r"新聞|日経|日本経済|時事|共同|Reuters|ロイター|Bloomberg|ブルームバーグ|NHK|テレ|TBS|FNN|ANN|CNN|BBC|AFP|ウォール|ジェトロ|官邸|日本銀行|"
+                   r"省$|庁$|東洋経済|ダイヤモンド|CNET|ITmedia|Impress|Watch|Yahoo!ニュース", re.I)
+OPINION = re.compile(r"エキスパート|世論調査|外交文書|社説|コラム|政流考|を解説$|時事解説|罠|[%％].*(答弁|支持)|生配信|無料配信")  # 論説・調査は、発言や動きそのものではない
+_gov = {}
 
 
-def fetch_events(themes, limit=3):
-    """テーマごとの検索語でニュースの見出しを拾う（直近 14 日）。同じ検索語は 1 回だけ取る。"""
-    out = []
-    for label, query in themes:
-        if query not in _events:
+def pairs(t):
+    t = re.sub(r"[\W_]+", "", t)
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def fetch_gov(themes, common, per=5, per_common=2, limit=12, days=14):
+    """テーマごとに直近 2 週間の報道を探し、公的な立場の人や機関の動きだけを残して、新しい順に混ぜる。"""
+    since, out = time.time() - days * 86400, []
+    names = {t[0] for t in themes}
+    for (label, query, must), cap in [(t, per) for t in themes] + [(t, per_common) for t in common if t[0] not in names]:
+        if query not in _gov:
             try:
-                _events[query] = news_search(query + " when:14d", limit, False)
-            except Exception:
-                _events[query] = []
-        if _events[query]:
-            out.append({"label": label, "items": _events[query]})
-    return out
+                got = news_search(f"{query} when:{days}d", 60, False)  # 関連度の高い 60 件の中から選ぶ
+                _gov[query] = sorted((x for x in got if x["t"] >= since and re.search(must, x["title"]) and OFFICIAL.search(x["title"])
+                                      and PRESS.search(x["src"]) and not ROUNDUP.search(x["title"]) and not OPINION.search(x["title"])), key=lambda x: -x["t"])
+            except Exception as e:
+                print(f"  政府・外交のニュースが取れない（{type(e).__name__}）", file=sys.stderr)
+                _gov[query] = []
+        n = 0
+        for x in _gov[query]:
+            p = pairs(x["title"])
+            if n >= cap:
+                break
+            if any(len(p & q) >= 0.4 * min(len(p), len(q)) for _, q in out):  # 同じ話の別の記事は 1 つだけ
+                continue
+            out.append((dict(x, label=label), p))
+            n += 1
+    return sorted((x for x, _ in out), key=lambda x: -x["t"])[:limit]
 
 
 def news_search(query, limit, newest_first=True):
@@ -381,8 +405,16 @@ def news_search(query, limit, newest_first=True):
     from email.utils import parsedate_to_datetime
     q = urllib.parse.quote(query)
     req = urllib.request.Request(NEWS.format(q=q), headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        xml = r.read().decode("utf-8", "replace")
+    for wait in (12, 30, None):  # 続けて頼むと一時的に断られる（429）ので、間を空けて頼み直す
+        try:
+            time.sleep(0.8)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                xml = r.read().decode("utf-8", "replace")
+            break
+        except urllib.error.HTTPError as e:
+            if wait is None or e.code not in (429, 503):
+                raise
+            time.sleep(wait)
     items = []
     for it in re.findall(r"<item>(.*?)</item>", xml, re.S):
         g = lambda t: html.unescape((re.search(rf"<{t}[^>]*>(.*?)</{t}>", it, re.S) or [None, ""])[1]).strip()
@@ -722,18 +754,20 @@ def main():
                 raise ValueError("日足が空")
             if not s["y"].startswith("^"):
                 data["info"] = fetch_info(s["y"])
+                since, recent, disc = time.time() - RECENT_DAYS * 86400, [], []
                 try:
-                    year = about_company(news_search(f'"{s["name"]}" {s["code"]} when:1y', 100), s["name"], s["code"])
-                    data["news"] = year[:10]
-                    disc = []
-                    try:
-                        disc = fetch_disclosures(s["code"])
-                        data["tdnet"] = disc[:15]
-                    except Exception as e:
-                        print(f"  適時開示が取れない（{type(e).__name__}）", file=sys.stderr)
-                    data["moves"] = find_moves(data["d"], s["name"], s["code"], year, disc)
+                    recent = about_company(news_search(f'"{s["name"]}" {s["code"]} when:{RECENT_DAYS}d', 100), s["name"], s["code"])
+                    recent = [x for x in recent if x["t"] >= since]
+                    data["news"] = recent[:10]
                 except Exception as e:
                     print(f"  ニュースが取れない（{type(e).__name__}）", file=sys.stderr)
+                try:
+                    disc = [x for x in fetch_disclosures(s["code"]) if x["t"] >= since]
+                    data["tdnet"] = disc[:15]
+                except Exception as e:
+                    print(f"  適時開示が取れない（{type(e).__name__}）", file=sys.stderr)
+                data["moves"] = find_moves(data["d"], s["name"], s["code"], recent, disc)
+                data["gov"] = fetch_gov(analysis.get("gov", {}).get(s["code"], []), analysis.get("gov_common", []))
                 if s["code"] in margin:
                     data["margin"] = margin[s["code"]]
                 if s["code"] in analysis.get("notes", {}):
