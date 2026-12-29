@@ -2,3 +2,4 @@ site/data/
 __pycache__/
 symbols.json
 analysis.json
+trigger_update.log
